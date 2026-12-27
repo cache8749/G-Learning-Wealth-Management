@@ -1,4 +1,3 @@
-
 import time
 import warnings
 warnings.filterwarnings('ignore')
@@ -23,126 +22,58 @@ def get_loss(trajs,
              beta, 
              num_trajs, 
              grad=False, 
-             eps=1e-7):
-  
-  error_tol= 1.e-12
-  max_iter_RL = 200
-  num_assets= num_risky_assets + 1
-  data_xvals = torch.zeros(num_trajs,  num_steps, num_assets, dtype=torch.float64, requires_grad=False)
-  data_uvals = torch.zeros(num_trajs,  num_steps, num_assets, dtype=torch.float64, requires_grad=False)
-        
-  for n in range(num_trajs):
-        for t in range(num_steps):
-            data_xvals[n,t,:] = torch.tensor(trajs[n][t][0],dtype=torch.float64)
-            data_uvals[n,t,:] = torch.tensor(trajs[n][t][1],dtype=torch.float64)
-                
-                
-  # allocate memory for tensors that wil be used to compute the forward pass
-  realized_rewards = torch.zeros(num_trajs, num_steps, dtype=torch.float64, requires_grad=False)
-  realized_cum_rewards = torch.zeros(num_trajs, dtype=torch.float64, requires_grad=False)
+             eps=1e-4,
+             error_tol=0.0,
+             free_params=(0,1,2,3),
+             rolling=False,
+             max_withdrawal=None):
+  """
+  Negative log-likelihood of the observed trajectories given reward_params = [lambda, omega, eta, rho].
 
-  realized_G_fun = torch.zeros(num_trajs, num_steps, dtype=torch.float64, requires_grad=False)
-  realized_F_fun  = torch.zeros(num_trajs,  num_steps, dtype=torch.float64, requires_grad=False)
+  max_iter_RL and error_tol must be the values used by the G-learner that is being imitated: the
+  covariance of the learned policy depends on the number of policy iterations. With error_tol=0 the
+  number of iterations is fixed, which also makes the loss a smooth function of the parameters.
 
-  realized_G_fun_cum = torch.zeros(num_trajs, dtype=torch.float64, requires_grad=False)  
-  realized_F_fun_cum = torch.zeros(num_trajs, dtype=torch.float64, requires_grad=False)  
+  rolling (use G_learning_rolling instead of G_learning) and max_withdrawal must match that G-learner as well.
 
-  reward_params_dict={}
-  loss_dict={}
-  loss_dict[-1]=np.array([0]*len(reward_params), dtype='float64') # perturb up
-  loss_dict[1]=np.array([0]*len(reward_params), dtype='float64') # perturb down
-  loss_grad = np.array([0]*len(reward_params), dtype='float64') 
+  If grad=True, also returns the central-difference gradient w.r.t. reward_params. Entries that are not
+  listed in free_params are left at zero, which saves two G-learning runs for each fixed parameter.
+  """
+  # trajs[n][t] is a state-action pair (x_t, u_t)
+  data = torch.as_tensor(np.asarray(trajs[:num_trajs], dtype='float64'))
+  data_xvals, data_uvals = data[:,:,0,:], data[:,:,1,:]
 
-  if grad: # compute gradient
-    for j in range(len(reward_params)):
-      for k in [-1,1]:
-            reward_params_dict[k]=reward_params
-            reward_params_dict[k][j]= reward_params_dict[k][j] + k*eps
-              
-            # 1. create a G-learner
-            G_learner = G_learning_portfolio_opt(num_steps,
-                                             reward_params_dict[k],    
-                                             beta,
-                                             benchmark_portf,
-                                             gamma,
-                                             num_risky_assets,
-                                             riskfree_rate,
-                                             expected_risky_returns,
-                                             Sigma_r,
-                                             x_vals_init,
-                                             use_for_WM=True)
-        
-            G_learner.reset_prior_policy()
-        
-            # run the G-learning recursion to get parameters of G- and F-functions
-            G_learner.G_learning(error_tol, max_iter_RL)
-        
-            # compute the rewards and realized values of G- and F-functions from 
-            # all trajectories
-            for n in range(num_trajs):
-              for t in range(num_steps):
-                
-                realized_rewards[n,t] = G_learner.compute_reward_on_traj(t,
-                                data_xvals[n,t,:], data_uvals[n,t,:])
+  def loss_at(params):
+    G_learner = G_learning_portfolio_opt(num_steps,
+                                         params,
+                                         beta,
+                                         benchmark_portf,
+                                         gamma,
+                                         num_risky_assets,
+                                         riskfree_rate,
+                                         expected_risky_returns,
+                                         Sigma_r,
+                                         x_vals_init,
+                                         use_for_WM=True,
+                                         max_withdrawal=max_withdrawal)
+    with torch.no_grad():
+      if rolling:
+        G_learner.G_learning_rolling(error_tol, max_iter_RL)
+      else:
+        G_learner.G_learning(error_tol, max_iter_RL)
+      return G_learner.neg_log_likelihood(data_xvals, data_uvals)
 
+  reward_params = np.array(reward_params, dtype='float64')
+  loss = loss_at(reward_params)
+  if not grad:
+    return loss
 
-                realized_G_fun[n,t] = G_learner.compute_G_fun_on_traj(t,
-                                data_xvals[n,t,:], data_uvals[n,t,:])
-
-
-                realized_F_fun[n,t] = G_learner.compute_F_fun_on_traj(t,
-                                data_xvals[n,t,:])
-                
-              realized_cum_rewards[n] = realized_rewards[n,:].sum()
-              realized_G_fun_cum[n] = realized_G_fun[n,:].sum()
-              realized_F_fun_cum[n] = realized_F_fun[n,:].sum()
-          
-
-
-            
-            loss_dict[k][j] = - beta *(realized_G_fun_cum.sum() - realized_F_fun_cum.sum())
-      loss_grad[j]=(loss_dict[1][j]-loss_dict[-1][j])/(2.0*eps)
-  
-  G_learner = G_learning_portfolio_opt(num_steps,
-                                      reward_params,
-                                      beta,
-                                      benchmark_portf,
-                                      gamma,
-                                      num_risky_assets,
-                                      riskfree_rate,
-                                      expected_risky_returns,
-                                      Sigma_r,
-                                      x_vals_init,
-                                      use_for_WM=True)
-        
-  G_learner.reset_prior_policy()
-        
-  G_learner.G_learning(error_tol, max_iter_RL)
-        
-  # compute the rewards and realized values of G- and F-functions from 
-  # all trajectories
-  for n in range(num_trajs):
-      for t in range(num_steps):
-                
-                realized_rewards[n,t] = G_learner.compute_reward_on_traj(t,
-                                data_xvals[n,t,:], data_uvals[n,t,:])
-
-
-                realized_G_fun[n,t] = G_learner.compute_G_fun_on_traj(t,
-                                data_xvals[n,t,:], data_uvals[n,t,:])
-
-
-                realized_F_fun[n,t] = G_learner.compute_F_fun_on_traj(t,
-                                data_xvals[n,t,:])
-                
-      realized_cum_rewards[n] = realized_rewards[n,:].sum()
-      realized_G_fun_cum[n] = realized_G_fun[n,:].sum()
-      realized_F_fun_cum[n] = realized_F_fun[n,:].sum()
-          
-    
-
-  loss = - beta *(realized_G_fun_cum.sum() - realized_F_fun_cum.sum())   
-  if grad:
-    return loss, loss_grad
-  else:
-    return loss  
+  loss_grad = np.zeros(len(reward_params))
+  for j in free_params:
+    # relative step, since lambda is ~1e-3 while the other parameters are ~1
+    h = eps*max(abs(reward_params[j]), 1e-3)
+    up, down = reward_params.copy(), reward_params.copy()
+    up[j] += h
+    down[j] -= h
+    loss_grad[j] = (loss_at(up) - loss_at(down)).item()/(2.0*h)
+  return loss, loss_grad

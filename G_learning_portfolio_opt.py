@@ -3,7 +3,6 @@ import warnings
 warnings.filterwarnings('ignore')
 import numpy as np
 import torch
-import torch.optim as optim
 import pandas as pd
 import scipy 
 
@@ -21,7 +20,8 @@ class G_learning_portfolio_opt:
                  exp_returns, # array of shape num_steps x num_stocks
                  Sigma_r,     # covariance matrix of returns of risky assets
                  init_x_vals, # array of initial asset position values (num_risky_assets + 1)
-                 use_for_WM = True): # use for wealth management tasks
+                 use_for_WM = True, # use for wealth management tasks
+                 max_withdrawal = None): # max fraction of the portfolio that can be withdrawn per step (None = no limit)
 
                 
         self.num_steps = num_steps
@@ -36,6 +36,8 @@ class G_learning_portfolio_opt:
         
         self.gamma = gamma
         self.use_for_WM = use_for_WM
+        assert max_withdrawal is None or 0 <= max_withdrawal < 1
+        self.max_withdrawal = max_withdrawal
         
         self.num_risky_assets = num_risky_assets
         self.r_f = riskfree_rate
@@ -72,32 +74,33 @@ class G_learning_portfolio_opt:
         # Torch tensor
         self.x_vals = torch.tensor(self.x_vals_np)
                 
-        # allocate memory for coefficients of R-, F- and G-functions        
-        self.F_xx = torch.zeros(self.num_steps, self.num_assets, self.num_assets, dtype=torch.float64,
-                                requires_grad=True)
-        self.F_x = torch.zeros(self.num_steps, self.num_assets, dtype=torch.float64,
-                               requires_grad=True)
-        self.F_0 = torch.zeros(self.num_steps,dtype=torch.float64,requires_grad=True)
-        
-        self.Q_xx = torch.zeros(self.num_steps, self.num_assets, self.num_assets,dtype=torch.float64,
-                                requires_grad=True)
-        self.Q_uu = torch.zeros(self.num_steps, self.num_assets, self.num_assets,dtype=torch.float64,
-                                requires_grad=True)
-        self.Q_ux = torch.zeros(self.num_steps, self.num_assets, self.num_assets,dtype=torch.float64,
-                                requires_grad=True)
-        self.Q_x = torch.zeros(self.num_steps, self.num_assets,dtype=torch.float64,requires_grad=True)
-        self.Q_u = torch.zeros(self.num_steps, self.num_assets,dtype=torch.float64,requires_grad=True)
-        self.Q_0 = torch.zeros(self.num_steps,dtype=torch.float64,requires_grad=True)
-        
-        self.R_xx = torch.zeros(self.num_steps, self.num_assets, self.num_assets,dtype=torch.float64,
-                                requires_grad=True)
-        self.R_uu = torch.zeros(self.num_steps, self.num_assets, self.num_assets,dtype=torch.float64,
-                                requires_grad=True)
-        self.R_ux = torch.zeros(self.num_steps, self.num_assets, self.num_assets,dtype=torch.float64,
-                                requires_grad=True)
-        self.R_x = torch.zeros(self.num_steps, self.num_assets,dtype=torch.float64,requires_grad=True)
-        self.R_u = torch.zeros(self.num_steps, self.num_assets,dtype=torch.float64,requires_grad=True)
-        self.R_0 = torch.zeros(self.num_steps,dtype=torch.float64,requires_grad=True)
+        # allocate memory for coefficients of R-, F- and G-functions
+        with torch.no_grad():
+            self.F_xx = torch.zeros(self.num_steps, self.num_assets, self.num_assets, dtype=torch.float64,
+                                    requires_grad=True)
+            self.F_x = torch.zeros(self.num_steps, self.num_assets, dtype=torch.float64,
+                                   requires_grad=True)
+            self.F_0 = torch.zeros(self.num_steps,dtype=torch.float64,requires_grad=True)
+
+            self.Q_xx = torch.zeros(self.num_steps, self.num_assets, self.num_assets,dtype=torch.float64,
+                                    requires_grad=True)
+            self.Q_uu = torch.zeros(self.num_steps, self.num_assets, self.num_assets,dtype=torch.float64,
+                                    requires_grad=True)
+            self.Q_ux = torch.zeros(self.num_steps, self.num_assets, self.num_assets,dtype=torch.float64,
+                                    requires_grad=True)
+            self.Q_x = torch.zeros(self.num_steps, self.num_assets,dtype=torch.float64,requires_grad=True)
+            self.Q_u = torch.zeros(self.num_steps, self.num_assets,dtype=torch.float64,requires_grad=True)
+            self.Q_0 = torch.zeros(self.num_steps,dtype=torch.float64,requires_grad=True)
+
+            self.R_xx = torch.zeros(self.num_steps, self.num_assets, self.num_assets,dtype=torch.float64,
+                                    requires_grad=True)
+            self.R_uu = torch.zeros(self.num_steps, self.num_assets, self.num_assets,dtype=torch.float64,
+                                    requires_grad=True)
+            self.R_ux = torch.zeros(self.num_steps, self.num_assets, self.num_assets,dtype=torch.float64,
+                                    requires_grad=True)
+            self.R_x = torch.zeros(self.num_steps, self.num_assets,dtype=torch.float64,requires_grad=True)
+            self.R_u = torch.zeros(self.num_steps, self.num_assets,dtype=torch.float64,requires_grad=True)
+            self.R_0 = torch.zeros(self.num_steps,dtype=torch.float64,requires_grad=True)
 
         
         self.reset_prior_policy()
@@ -136,22 +139,6 @@ class G_learning_portfolio_opt:
             self.Sigma_prior[t,:,:] = 0.1 * torch.eye(self.num_assets).clone()
             self.Sigma_prior_inv[t,:,:] = 10.0 * torch.eye(self.num_assets).clone() # np.linalg.inv(self.Sigma_prior[t,:,:])
     
-    def reward_fun(self, t, x_vals, u_vals, exp_rets, lambd, Sigma_hat):
-        """
-        The reward function 
-        """
-        x_plus = x_vals + u_vals
-        
-        p_hat = self.rho.clone() * self.benchmark_portf[t] + (1-self.rho.clone())*self.eta.clone()*x_vals.sum()
-        
-        aux_1 = - self.lambd.clone() * p_hat**2         
-        aux_2 = - u_vals.sum()   
-        aux_3 = 2*self.lambd.clone() * p_hat * x_plus.dot(torch.ones(num_assets) + exp_rets)
-        aux_4 = - self.lambd.clone() * x_plus.mm(Sigma_hat.mv(x_plus))
-        aux_5 = - u_vals.mm(self.Omega_mat.clone().mv(u_vals))
-        
-        return aux_1 + aux_2 + aux_3 + aux_4 + aux_5  
-    
     def compute_reward_fun(self):
         """
         Compute coefficients R_xx, R_ux, etc. for all steps
@@ -165,51 +152,43 @@ class G_learning_portfolio_opt:
             one_plus_exp_ret_by_one = torch.ger(one_plus_exp_ret,torch.ones(self.num_assets,dtype=torch.float64))
             one_plus_exp_ret_by_one_T = one_plus_exp_ret_by_one.t()     
             one_one_T_mat = torch.ones(self.num_assets,self.num_assets)
-            
-            self.R_xx[t,:,:] = (-self.lambd.clone()*(self.eta.clone()**2)*(self.rho.clone()**2)*one_one_T_mat
-                                 + 2*self.lambd.clone()*self.eta.clone()*self.rho.clone()*one_plus_exp_ret_by_one
-                                 - self.lambd.clone()*Sigma_hat)
-            
-            self.R_ux[t,:,:] = (2*self.lambd.clone()*self.eta.clone()*self.rho.clone()*one_plus_exp_ret_by_one
-                                 - 2*self.lambd.clone()*Sigma_hat)
-            
-            self.R_uu[t,:,:] = - self.lambd.clone() * Sigma_hat - self.Omega_mat.clone()
-            
-            self.R_x[t,:] =  (-2*self.lambd.clone()*self.eta.clone()*self.rho.clone()*(1-self.rho.clone())*benchmark_portf *
-                                 torch.ones(self.num_assets,dtype=torch.float64)
-                                 + 2*self.lambd.clone()*(1-self.rho.clone())*benchmark_portf * one_plus_exp_ret)
-            
-            self.R_u[t,:] = (2*self.lambd.clone()*(1-self.rho.clone())*benchmark_portf * one_plus_exp_ret
-                             - torch.ones(self.num_assets,dtype=torch.float64))
-            
-            self.R_0[t] = - self.lambd.clone()*((1-self.rho.clone())**2) * (benchmark_portf**2)
+
+            with torch.no_grad():
+                self.R_xx[t,:,:] = (-self.lambd.clone()*(self.eta.clone()**2)*(self.rho.clone()**2)*one_one_T_mat
+                                     + 2*self.lambd.clone()*self.eta.clone()*self.rho.clone()*one_plus_exp_ret_by_one
+                                     - self.lambd.clone()*Sigma_hat)
+
+                self.R_ux[t,:,:] = (2*self.lambd.clone()*self.eta.clone()*self.rho.clone()*one_plus_exp_ret_by_one
+                                     - 2*self.lambd.clone()*Sigma_hat)
+
+                self.R_uu[t,:,:] = - self.lambd.clone() * Sigma_hat - self.Omega_mat.clone()
+
+                self.R_x[t,:] =  (-2*self.lambd.clone()*self.eta.clone()*self.rho.clone()*(1-self.rho.clone())*benchmark_portf *
+                                     torch.ones(self.num_assets,dtype=torch.float64)
+                                     + 2*self.lambd.clone()*(1-self.rho.clone())*benchmark_portf * one_plus_exp_ret)
+
+                self.R_u[t,:] = (2*self.lambd.clone()*(1-self.rho.clone())*benchmark_portf * one_plus_exp_ret
+                                 - torch.ones(self.num_assets,dtype=torch.float64))
+
+                self.R_0[t] = - self.lambd.clone()*((1-self.rho.clone())**2) * (benchmark_portf**2)
                 
          
     def project_cash_injections(self):
         """
-        Compute the expected values of future asset positions, and the expected cash injection for future steps,
-        as well as realized values of the target portfolio
+        Compute the expected asset positions at the start of each step, and the expected cash injection at each step.
+        This assumes that the policy is trained.
         """
-           
-        # this assumes that the policy is trained
-        for t in range(1, self.num_steps):  # the initial value is fixed 
-            
-            # increment the previous x_t
-            
-            delta_x_t = self.u_bar_prior[t,:] + self.v_bar_prior[t,:,:].mv(self.x_vals[t-1,:])
-            self.x_vals[t,:] = self.x_vals[t-1,:] + delta_x_t
-            
+        for t in range(self.num_steps):  # the initial positions x_vals[0] are given
+
+            # mean action of the time-t policy, given the expected positions at the start of step t
+            delta_x_t = (self.u_bar_prior[t,:] + self.v_bar_prior[t,:,:].mv(self.x_vals[t,:])).detach()
+            self.expected_c_t[t] = delta_x_t.sum()
+            self.expected_portf_val[t] = self.x_vals[t,:].sum()
+
             # grow using the expected return
-            self.x_vals[t,:] = (torch.ones(self.num_assets)+ self.exp_returns[t,:])*self.x_vals[t,:]
-            
-            # compute c_t
-            self.expected_c_t[t] = delta_x_t.sum().data # detach().numpy()
-            
-            # expected portfolio value for this step
-            self.expected_portf_val[t] = self.x_vals[t,:].sum().data # .detach().numpy()
-    
-            
-                                                                                      
+            if t < self.num_steps - 1:
+                self.x_vals[t+1,:] = (1 + self.exp_returns[t,:])*(self.x_vals[t,:] + delta_x_t)
+
     def set_terminal_conditions(self):
         """
         set the terminal condition for the F-function
@@ -250,48 +229,51 @@ class G_learning_portfolio_opt:
             Sigma_tilde_inv_R_u = Sigma_tilde_inv.mv(self.R_u[-1,:].clone())
             Sigma_tilde_inv_R_ux = Sigma_tilde_inv.mm(self.R_ux[-1,:,:].clone())
             Sigma_tilde_inv_t_R_uu = Sigma_tilde_inv.mm(self.R_uu[-1,:,:].clone())
-            
+
+            with torch.no_grad():
             # though the action at the last step is deterministic, we can feed 
             # parameters of the prior with these values                     
               
-            self.u_bar_prior[-1,:]   = (1/(2 * self.lambd.clone()))* Sigma_tilde_inv.clone().mv(self.R_u[-1,:].clone())
-            self.v_bar_prior[-1,:,:] = (1/(2 * self.lambd.clone()))* Sigma_tilde_inv.clone().mm(self.R_ux[-1,:,:].clone())    
-                
-            # First compute the coefficients of the reward function at the last step
+                self.u_bar_prior[-1,:]   = (1/(2 * self.lambd.clone()))* Sigma_tilde_inv.clone().mv(self.R_u[-1,:].clone())
+                self.v_bar_prior[-1,:,:] = (1/(2 * self.lambd.clone()))* Sigma_tilde_inv.clone().mm(self.R_ux[-1,:,:].clone())
 
-            
-            # the coefficients of F-function for the last step
-            
-            # F_xx                 
-            self.F_xx[-1,:,:] = (self.R_xx[-1,:,:].clone()
-                                 + (1/(2*self.lambd.clone()))* self.R_ux[-1,:,:].clone().t().mm(Sigma_tilde_inv_t_R_ux)
-                                 + (1/(4*self.lambd.clone()**2))* self.R_ux[-1,:,:].clone().t().mm(
-                                      Sigma_tilde_inv_t_R_uu.clone().mm(Sigma_tilde_inv.clone().mm(self.R_ux[-1,:,:].clone())))
+                # First compute the coefficients of the reward function at the last step
+
+
+                # the coefficients of F-function for the last step
+
+                # F_xx
+                self.F_xx[-1,:,:] = (self.R_xx[-1,:,:].clone()
+                                     + (1/(2*self.lambd.clone()))* self.R_ux[-1,:,:].clone().t().mm(Sigma_tilde_inv_t_R_ux)
+                                     + (1/(4*self.lambd.clone()**2))* self.R_ux[-1,:,:].clone().t().mm(
+                                          Sigma_tilde_inv_t_R_uu.clone().mm(Sigma_tilde_inv.clone().mm(self.R_ux[-1,:,:].clone())))
+                                    )
+                # keep F_xx symmetric (see update_F_params)
+                self.F_xx[-1,:,:] = 0.5*(self.F_xx[-1,:,:] + self.F_xx[-1,:,:].t()).clone()
+
+                # F_x
+                self.F_x[-1,:] = (self.R_x[-1,:].clone()
+                                     + (1/(self.lambd.clone()))* self.R_ux[-1,:,:].clone().t().mv(Sigma_tilde_inv_t_R_u.clone())
+                                     + (1/(2*self.lambd.clone()**2))* self.R_ux[-1,:,:].clone().t().mv(
+                                          Sigma_tilde_inv_t_R_uu.clone().mv(Sigma_tilde_inv_R_u.clone()))
                                 )
-            
-            # F_x                    
-            self.F_x[-1,:] = (self.R_x[-1,:].clone()
-                                 + (1/(self.lambd.clone()))* self.R_ux[-1,:,:].clone().t().mv(Sigma_tilde_inv_t_R_u.clone())
-                                 + (1/(2*self.lambd.clone()**2))* self.R_ux[-1,:,:].clone().t().mv(
-                                      Sigma_tilde_inv_t_R_uu.clone().mv(Sigma_tilde_inv_R_u.clone()))
-                            )
-            
-            
-        
-            # F_0   
-            self.F_0[-1] = (self.R_0[-1].clone() 
-                            +  (1/(2*self.lambd.clone()))* self.R_u[-1,:].clone().dot(Sigma_tilde_inv_R_u.clone())
-                            + (1/(4*self.lambd.clone()**2))* self.R_u[-1,:].clone().dot(
-                                Sigma_tilde_inv_t_R_uu.clone().mv(Sigma_tilde_inv_R_u.clone()))
-                           )
-            
-            # for the Q-function at the last step:
-            self.Q_xx[-1,:,:] = self.R_xx[-1,:,:].clone()
-            self.Q_ux[-1,:,:] = self.R_ux[-1,:,:].clone()
-            self.Q_uu[-1,:,:] = self.R_uu[-1,:,:].clone()
-            self.Q_u[-1,:] = self.R_u[-1,:].clone()
-            self.Q_x[-1,:] = self.R_x[-1,:].clone()
-            self.Q_0[-1] = self.R_0[-1].clone()
+
+
+
+                # F_0
+                self.F_0[-1] = (self.R_0[-1].clone()
+                                +  (1/(2*self.lambd.clone()))* self.R_u[-1,:].clone().dot(Sigma_tilde_inv_R_u.clone())
+                                + (1/(4*self.lambd.clone()**2))* self.R_u[-1,:].clone().dot(
+                                    Sigma_tilde_inv_t_R_uu.clone().mv(Sigma_tilde_inv_R_u.clone()))
+                               )
+
+                # for the Q-function at the last step:
+                self.Q_xx[-1,:,:] = self.R_xx[-1,:,:].clone()
+                self.Q_ux[-1,:,:] = self.R_ux[-1,:,:].clone()
+                self.Q_uu[-1,:,:] = self.R_uu[-1,:,:].clone()
+                self.Q_u[-1,:] = self.R_u[-1,:].clone()
+                self.Q_x[-1,:] = self.R_x[-1,:].clone()
+                self.Q_0[-1] = self.R_0[-1].clone()
             
             
             
@@ -302,8 +284,6 @@ class G_learning_portfolio_opt:
         find the optimal policy for the time dependent policy
         
         """   
-        print('Doing G-learning, it may take a few seconds...')
-        
         # set terminal conditions
         self.set_terminal_conditions()
         
@@ -314,6 +294,45 @@ class G_learning_portfolio_opt:
         for t in range(self.num_steps-2,-1,-1):
             self.step_G_learning(t, err_tol, max_iter)
             
+    def G_learning_rolling(self, err_tol, max_iter):
+        """
+        Find the policy without looking ahead. exp_returns[t] is the forecast for step t that is available when
+        the time-t decision is made. G_learning() uses the forecasts of all steps at once, so its time-t policy
+        depends on forecasts that are only made later. Here the problem is solved again at each step t over the
+        remaining horizon, with the time-t forecast held constant, and only the time-t policy is kept.
+
+        Only the policy (u_bar_prior, v_bar_prior, Sigma_prior, Sigma_prior_inv) is set, not the F- and Q-functions.
+        """
+        self.reset_prior_policy()
+        for t in range(self.num_steps):
+            horizon = self.num_steps - t
+            sub = G_learning_portfolio_opt(horizon,
+                                           [self.lambd.item(), self.Omega_mat[0,0].item(), self.eta.item(), self.rho.item()],
+                                           self.beta.item(),
+                                           self.benchmark_portf[t:].numpy(),
+                                           self.gamma,
+                                           self.num_risky_assets,
+                                           self.r_f,
+                                           np.tile(self.exp_returns_np[t,1:], (horizon,1)),
+                                           self.Sigma_r_np,
+                                           self.x_vals_np[0,:],
+                                           use_for_WM=self.use_for_WM)
+            with torch.no_grad():
+                sub.G_learning(err_tol, max_iter)
+            for name in ('u_bar_prior', 'v_bar_prior', 'Sigma_prior', 'Sigma_prior_inv'):
+                getattr(self, name)[t] = getattr(sub, name)[0].detach()
+
+    def apply_cash_limit(self, x_t, u_t):
+        """
+        Limit the net withdrawal -sum(u_t) to max_withdrawal * sum(x_t). If the limit is exceeded, the same dollar
+        amount is added to every trade, which is the smallest change of u_t that satisfies the limit.
+        The policy itself is optimized without the limit. x_t, u_t - numpy arrays of length num_assets
+        """
+        if self.max_withdrawal is None:
+            return u_t
+        excess = -self.max_withdrawal * x_t.sum() - u_t.sum()
+        return u_t + max(excess, 0.0) / self.num_assets
+
     def step_G_learning(self, t, err_tol, max_iter):
         """
         Perform one step of backward iteration for G-learning self-consistent equations
@@ -330,6 +349,12 @@ class G_learning_portfolio_opt:
         # update parameters of Q_function using next-step F-function values
         self.update_Q_params(t, A_t,Sigma_hat_t)
              
+        # With err_tol <= 0 the number of iterations is fixed at max_iter. Q does not change within a step,
+        # so the first max_iter-1 policy updates can be summed exactly instead of being looped over.
+        if err_tol <= 0 and max_iter > 1:
+            self.skip_policy_updates(t, max_iter - 1)
+            self.iter_counts[t] = max_iter - 1
+
         # iterate between policy evaluation and policy improvement  
         while self.iter_counts[t] < max_iter:
                 
@@ -365,27 +390,27 @@ class G_learning_portfolio_opt:
                 
         ones = torch.ones(self.num_assets,dtype=torch.float64)    
         one_plus_exp_ret = torch.ones(self.num_assets,dtype=torch.float64) + self.exp_returns[t,:]
-    
-        self.Q_xx[t,:,:] = (self.R_xx[t,:,:].clone() 
-                            + self.gamma *( (A_t.clone().mm(self.F_xx[t+1,:,:].clone())).mm(A_t.clone())  
-                                           + self.Sigma_r_tilde.clone() * self.F_xx[t+1,:,:].clone() ) )
+
+        with torch.no_grad():
+            self.Q_xx[t,:,:] = (self.R_xx[t,:,:].clone()
+                                + self.gamma *( (A_t.clone().mm(self.F_xx[t+1,:,:].clone())).mm(A_t.clone())
+                                               + self.Sigma_r_tilde.clone() * self.F_xx[t+1,:,:].clone() ) )
 
 
-        self.Q_ux[t,:,:] = (self.R_ux[t,:,:].clone() 
-                            + 2 * self.gamma *( (A_t.clone().mm(self.F_xx[t+1,:,:].clone())).mm(A_t.clone())  
-                                           + self.Sigma_r_tilde.clone() * self.F_xx[t+1,:,:].clone() ) 
-                           )
-    
-        self.Q_uu[t,:,:] = (self.R_uu[t,:,:].clone()  
-                            + self.gamma *( (A_t.clone().mm(self.F_xx[t+1,:,:].clone())).mm(A_t.clone())  
-                                           + self.Sigma_r_tilde.clone() * self.F_xx[t+1,:,:].clone() )
-                            - self.Omega_mat.clone()
-                           )
+            self.Q_ux[t,:,:] = (self.R_ux[t,:,:].clone()
+                                + 2 * self.gamma *( (A_t.clone().mm(self.F_xx[t+1,:,:].clone())).mm(A_t.clone())
+                                               + self.Sigma_r_tilde.clone() * self.F_xx[t+1,:,:].clone() )
+                               )
+
+            self.Q_uu[t,:,:] = (self.R_uu[t,:,:].clone()
+                                + self.gamma *( (A_t.clone().mm(self.F_xx[t+1,:,:].clone())).mm(A_t.clone())
+                                               + self.Sigma_r_tilde.clone() * self.F_xx[t+1,:,:].clone() )
+                               )  # note: R_uu already contains -Omega, so it must not be subtracted again
 
 
-        self.Q_x[t,:] = self.R_x[t,:].clone() + self.gamma * A_t.clone().mv(self.F_x[t+1,:].clone()) 
-        self.Q_u[t,:] = self.R_u[t,:].clone() + self.gamma * A_t.clone().mv(self.F_x[t+1,:].clone())
-        self.Q_0[t]   = self.R_0[t].clone() + self.gamma * self.F_0[t+1].clone()
+            self.Q_x[t,:] = self.R_x[t,:].clone() + self.gamma * A_t.clone().mv(self.F_x[t+1,:].clone())
+            self.Q_u[t,:] = self.R_u[t,:].clone() + self.gamma * A_t.clone().mv(self.F_x[t+1,:].clone())
+            self.Q_0[t]   = self.R_0[t].clone() + self.gamma * self.F_0[t+1].clone()
 
 
         
@@ -402,28 +427,44 @@ class G_learning_portfolio_opt:
         W_t = (self.beta.clone() * self.Q_u[t,:].clone() 
                +  self.Sigma_prior_inv[t,:,:].clone().mv(self.u_bar_prior[t,:]).clone())
         Sigma_p_bar =  self.Sigma_prior_inv[t,:,:].clone() - 2 * self.beta.clone() * self.Q_uu[t,:,:].clone()
-        Sigma_p_bar_inv = torch.inverse(Sigma_p_bar + self.reg_mat)
+        Sigma_p_bar_inv = torch.inverse(Sigma_p_bar)
         
         # update parameters of F-function
-        self.F_xx[t,:,:] = self.Q_xx[t,:,:].clone() + (1/(2*self.beta.clone()))*(U_t.t().mm(Sigma_p_bar_inv.clone().mm(U_t))
-                                    - self.v_bar_prior[t,:,:].clone().t().mm(
-                                        self.Sigma_prior_inv[t,:,:].clone().mm(self.v_bar_prior[t,:,:].clone())))
+        with torch.no_grad():
+            self.F_xx[t,:,:] = self.Q_xx[t,:,:].clone() + (1/(2*self.beta.clone()))*(U_t.t().mm(Sigma_p_bar_inv.clone().mm(U_t))
+                                        - self.v_bar_prior[t,:,:].clone().t().mm(
+                                            self.Sigma_prior_inv[t,:,:].clone().mm(self.v_bar_prior[t,:,:].clone())))
+            # R_xx is not symmetric, but Q_ux = R_ux + 2*gamma*(...) is only valid for symmetric F_xx.
+            # Symmetrizing leaves the quadratic form x^T F_xx x unchanged.
+            self.F_xx[t,:,:] = 0.5*(self.F_xx[t,:,:] + self.F_xx[t,:,:].t()).clone()
+
+
+            self.F_x[t,:] = self.Q_x[t,:].clone() + (1/self.beta.clone())*(U_t.t().mv(Sigma_p_bar_inv.clone().mv(W_t))
+                                        - self.v_bar_prior[t,:,:].clone().t().mv(
+                                            self.Sigma_prior_inv[t,:,:].clone().mv(self.u_bar_prior[t,:].clone())))
+
+
+            self.F_0[t] = self.Q_0[t].clone() + ( (1/(2*self.beta.clone()))*(W_t.dot(Sigma_p_bar_inv.clone().mv(W_t))
+                                        - self.u_bar_prior[t,:].clone().dot(
+                                            self.Sigma_prior_inv[t,:,:].clone().mv(self.u_bar_prior[t,:].clone())))
+                                        - (1/(2*self.beta.clone())) * (torch.linalg.slogdet(Sigma_p_bar)[1]
+                                                           - torch.linalg.slogdet(self.Sigma_prior_inv[t,:,:])[1]) )
         
         
-        self.F_x[t,:] = self.Q_x[t,:].clone() + (1/self.beta.clone())*(U_t.mv(Sigma_p_bar_inv.clone().mv(W_t))
-                                    - self.v_bar_prior[t,:,:].clone().mv(
-                                        self.Sigma_prior_inv[t,:,:].clone().mv(self.u_bar_prior[t,:].clone())))
         
-        
-        self.F_0[t] = self.Q_0[t].clone() + ( (1/(2*self.beta.clone()))*(W_t.dot(Sigma_p_bar_inv.clone().mv(W_t))
-                                    - self.u_bar_prior[t,:].clone().dot(
-                                        self.Sigma_prior_inv[t,:,:].clone().mv(self.u_bar_prior[t,:].clone())))
-                                    - (1/(2*self.beta.clone())) * (torch.log(torch.det(self.Sigma_prior[t,:,:].clone()+
-                                                                              self.reg_mat))
-                                                       - torch.log(torch.det(Sigma_p_bar_inv.clone() + self.reg_mat))) )
-        
-        
-        
+    def skip_policy_updates(self, t, k):
+        """
+        Apply k iterations of update_policy_params at once. Each iteration adds -2*beta*Q_uu to the precision P,
+        beta*Q_u to P*u_bar, and beta*Q_ux to P*v_bar, so k iterations add k times these amounts.
+        """
+        P_old = self.Sigma_prior_inv[t,:,:].clone()
+        P_new = P_old - 2 * k * self.beta * self.Q_uu[t,:,:]
+        Sigma_new = torch.inverse(P_new)
+        self.u_bar_prior[t,:] = Sigma_new.mv(P_old.mv(self.u_bar_prior[t,:]) + k * self.beta * self.Q_u[t,:])
+        self.v_bar_prior[t,:,:] = Sigma_new.mm(P_old.mm(self.v_bar_prior[t,:,:]) + k * self.beta * self.Q_ux[t,:,:])
+        self.Sigma_prior[t,:,:] = Sigma_new
+        self.Sigma_prior_inv[t,:,:] = P_new
+
     def update_policy_params(self,t):
         """
         update parameters of the Gaussian policy using current coefficients of the F- and G-functions
@@ -431,7 +472,7 @@ class G_learning_portfolio_opt:
         
         new_Sigma_prior_inv = self.Sigma_prior_inv[t,:,:].clone() - 2 * self.beta.clone() * self.Q_uu[t,:,:].clone()
         
-        Sigma_prior_new = torch.inverse(new_Sigma_prior_inv + self.reg_mat)
+        Sigma_prior_new = torch.inverse(new_Sigma_prior_inv)
         
         # update parameters using the previous value of Sigma_prior_inv
         self.u_bar_prior[t,:] = Sigma_prior_new.mv(self.Sigma_prior_inv[t,:,:].clone().mv(self.u_bar_prior[t,:].clone())
@@ -451,20 +492,36 @@ class G_learning_portfolio_opt:
             self.u_bar_prior[t-1,:] = self.u_bar_prior[t,:].clone()
             self.v_bar_prior[t-1,:,:] = self.v_bar_prior[t,:,:].clone()
             
-    def trajs_to_torch_tensors(self,trajs):
+    def neg_log_likelihood(self, x_vals, u_vals):
         """
-        Convert data from a list of lists into Torch tensors
+        Exact negative log-likelihood of observed actions under the trained Gaussian policy
+        pi(u_t|x_t) = N(u_bar_t + v_bar_t x_t, Sigma_t), summed over trajectories and steps.
+
+        This equals -sum[ log pi_0 + beta*(G - F) ]. The log pi_0 term cannot be dropped because
+        G_learning() updates pi_0 iteratively, so that it depends on the reward parameters.
+
+        If max_withdrawal is set, actions at the limit are treated as censored: the action drawn from the policy was
+        u_t - a for some unknown shift a >= 0 (see apply_cash_limit), which is integrated out analytically.
+
+        x_vals, u_vals - tensors of shape num_trajs x num_steps x num_assets
         """
-        num_trajs = len(trajs)
-        
-        self.data_xvals = torch.zeros(num_trajs,self.num_steps,self.num_assets,dtype=torch.float64)
-        self.data_uvals = torch.zeros(num_trajs,self.num_steps,self.num_assets,dtype=torch.float64)
-            
-        for n in range(num_trajs):
-            for t in range(self.num_steps):
-                self.data_xvals[n,t,:] = torch.tensor(trajs[n][t][0],dtype=torch.float64).clone()
-                self.data_uvals[n,t,:] = torch.tensor(trajs[n][t][1],dtype=torch.float64).clone()
-                
+        nll = 0.0
+        for t in range(self.num_steps):
+            mean = self.u_bar_prior[t,:] + x_vals[:,t,:].mm(self.v_bar_prior[t,:,:].t())
+            resid = u_vals[:,t,:] - mean
+            prec = self.Sigma_prior_inv[t,:,:]
+            nll = nll + 0.5*((resid.mm(prec)*resid).sum()
+                             + resid.shape[0]*(self.num_assets*np.log(2*np.pi)
+                                               - torch.linalg.slogdet(prec)[1]))
+            if self.max_withdrawal is not None:
+                wealth = x_vals[:,t,:].sum(1)
+                at_limit = u_vals[:,t,:].sum(1) <= -self.max_withdrawal*wealth + 1e-9*(1 + wealth.abs())
+                k = prec.sum()
+                b = resid[at_limit].mm(prec).sum(1)
+                nll = nll - (b**2/(2*k) + 0.5*torch.log(2*np.pi/k)
+                             + torch.special.log_ndtr(b/torch.sqrt(k))).sum()
+        return nll
+
     def compute_reward_on_traj(self,
                               t,
                               x_t, u_t):
@@ -509,103 +566,3 @@ class G_learning_portfolio_opt:
         aux_0 = self.F_0[t].clone()
         
         return aux_xx + aux_x + aux_0
-
-                 
-    def MaxEntIRL(self,
-                  trajs,
-                  learning_rate,
-                  err_tol, max_iter):
-        
-        """
-        Estimate parameters of the reward function using MaxEnt IRL.
-        Inputs:
-        
-        trajs - a list of trajectories. Each trajectory is a list of state-action pairs, stored as a tuple.
-                We assume each trajectory has the same length
-        """
-        
-        # omega is a tunable parameter that determines the cost matrix self.Omega_mat
-        omega_init = 15.0
-        self.omega = torch.tensor(omega_init, requires_grad=True, dtype=torch.float64)
-        
-        # also set beta to be small 
-        beta_init = 50 
-        self.beta = torch.tensor(beta_init, requires_grad=True, dtype=torch.float64)
-        
-        reward_params =  [self.lambd, self.eta, self.rho, self.omega, self.beta]
-        
-        print("Omega mat...")
-        self.Omega_mat = self.omega * torch.eye(self.num_assets,dtype=torch.float64)
-        print("g learning...")
-        self.reset_prior_policy()
-        self.G_learning(err_tol, max_iter)
-        print("intialize optimizer...")
-        optimizer = optim.Adam(reward_params, lr=learning_rate)
-        print("zero grad...")
-        optimizer.zero_grad()
-        
-        num_trajs = len(trajs)
-        print("trajs_to_torch_tensors...")
-        # fill in Torch tensors for the trajectory data
-        self.trajs_to_torch_tensors(trajs)
-        print("constructing zero tensors...")   
-        self.realized_rewards = torch.zeros(num_trajs,self.num_steps,dtype=torch.float64,requires_grad=True)
-        self.realized_cum_rewards = torch.zeros(num_trajs, dtype=torch.float64, requires_grad=True)
-        print("constructing zero tensors...")  
-        self.realized_G_fun = torch.zeros(num_trajs,self.num_steps,dtype=torch.float64, requires_grad=True)
-        self.realized_F_fun = torch.zeros(num_trajs,self.num_steps,dtype=torch.float64, requires_grad=True)
-        print("constructing zero tensors...")  
-        self.realized_G_fun_cum = torch.zeros(num_trajs,dtype=torch.float64, requires_grad=True)
-        self.realized_F_fun_cum = torch.zeros(num_trajs,dtype=torch.float64, requires_grad=True)
-        print("done...")  
-        
-        num_iter_IRL = 3
-        
-        for i in range(num_iter_IRL):
-            
-            print('GIRL iteration = ', i)
-       
-            self.Omega_mat = self.omega * torch.eye(self.num_assets,dtype=torch.float64)
-    
-            for n in range(101):
-                if n%100==0:
-                    print(n)
-                for t in range(self.num_steps):
-                    
-                    
-                    # compute rewards obtained at each step for each trajectory
-                    # given the model paramaters
-        
-                    self.realized_rewards[n,t] = self.compute_reward_on_traj(t,
-                                                                self.data_xvals[n,t,:],
-                                                                self.data_uvals[n,t,:])
-                                                                
-            
-                    # compute the log-likelihood by looping over trajectories
-                    self.realized_G_fun[n,t] = self.compute_G_fun_on_traj(t,
-                                                                self.data_xvals[n,t,:],
-                                                                self.data_uvals[n,t,:])
-                
-                
-                    self.realized_F_fun[n,t] = self.compute_F_fun_on_traj(t,
-                                                                self.data_xvals[n,t,:])
-                
-
-                self.realized_cum_rewards[n] = self.realized_rewards[n,:].sum().clone()
-                self.realized_G_fun_cum[n] = self.realized_G_fun[n,:].sum().clone()
-                self.realized_F_fun_cum[n] = self.realized_F_fun[n,:].sum().clone()
-            
-            # the negative log-likelihood will not include terms ~ Sigma_p as we do not optimize over its value
-            loss = - self.beta.clone()*(self.realized_G_fun_cum.sum().clone() - self.realized_F_fun_cum.sum().clone())
-        
-            optimizer.zero_grad()
-        
-            loss.backward() 
-        
-            optimizer.step()
-        
-            print('Iteration = ', i)
-            print('Loss = ', loss.detach().numpy())
-        
-           
-        print('Done optimizing reward parameters')
